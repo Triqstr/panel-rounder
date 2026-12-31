@@ -24,6 +24,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_NAME = "Panel Rounder"
+DONATE_URL = "https://ko-fi.com/futureflow"
 CSS_PATH = os.path.join(GLib.get_user_config_dir(), "gtk-3.0", "gtk.css")
 BEGIN = "/* >>> panel-rounder: managed by the Panel Rounder app >>> */"
 END = "/* <<< panel-rounder <<< */"
@@ -346,6 +347,7 @@ class Window(Gtk.ApplicationWindow):
         self.status = Gtk.Label(wrap=True, xalign=0, max_width_chars=48)
         self.status.get_style_context().add_class("dim-label")
         box.pack_start(self.status, False, False, 0)
+        box.pack_start(self.donate_link(), False, False, 0)
 
         self.check_system()
         if self.panels:
@@ -353,6 +355,13 @@ class Window(Gtk.ApplicationWindow):
             self.combo.set_active_id(str(rounded[0] if rounded else self.panels[0].id))
         screen = self.get_screen()
         screen.connect("composited-changed", lambda _s: self.check_system())
+
+    @staticmethod
+    def donate_link():
+        link = Gtk.LinkButton.new_with_label(DONATE_URL, "\u2665 Support this app")
+        link.set_halign(Gtk.Align.END)
+        link.set_tooltip_text("Opens %s in your browser" % DONATE_URL)
+        return link
 
     @staticmethod
     def _row(grid, row, text, widget):
@@ -525,6 +534,7 @@ class Window(Gtk.ApplicationWindow):
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         scroll.add(box)
         dialog.get_content_area().pack_start(scroll, True, True, 0)
+        dialog.get_content_area().pack_start(self.donate_link(), False, False, 6)
         dialog.show_all()
         dialog.run()
         dialog.destroy()

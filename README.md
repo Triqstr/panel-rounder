@@ -22,7 +22,7 @@ That's what it was made for.
 2. Install it, using the name of the file you downloaded:
 
    ```
-   sudo apt install ~/Downloads/panel-rounder_1.2_all.deb
+   sudo apt install ~/Downloads/panel-rounder_1.3_all.deb
    ```
 
 It appears in the menu under Settings. To update, do the same with the newer file.
