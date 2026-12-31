@@ -2,7 +2,7 @@
 # Build panel-rounder_VERSION_all.deb in this folder. Needs dpkg-deb.
 set -e
 cd "$(dirname "$0")"
-version=1.3
+version=1.4
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 chmod 755 "$root"
