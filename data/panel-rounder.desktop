@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Panel Rounder
+Comment=Round the corners of your Xfce panels
+Exec=panel-rounder
+Icon=panel-rounder
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;XFCE;X-XFCE-SettingsDialog;X-XFCE-PersonalSettings;
+Keywords=panel;corner;round;radius;
