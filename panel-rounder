@@ -1,8 +1,9 @@
 #!/usr/bin/python3
-"""Panel Rounder - round the corners of individual Xfce panels.
+"""Panel Rounder - round the corners of individual Xfce panels, and float them.
 
 It keeps one clearly marked block in ~/.config/gtk-3.0/gtk.css and never
-touches anything else in that file.
+touches anything else in that file. Floating uses the panel's own position
+setting and the window manager's margins.
 
 Copyright (C) 2026 Triqstr
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -30,11 +31,19 @@ BEGIN = "/* >>> panel-rounder: managed by the Panel Rounder app >>> */"
 END = "/* <<< panel-rounder <<< */"
 BLOCK_RE = re.compile(r"\n*" + re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n*", re.S)
 SETTINGS_RE = re.compile(r"/\* settings: (\{.*?\}) \*/")
+MARGINS_RE = re.compile(r"/\* margins: (\{.*\}) \*/")
+POSITION_RE = re.compile(r"p=(\d+);x=(-?\d+);y=(-?\d+)")
 
 CORNERS = ("tl", "tr", "br", "bl")  # same order as CSS border-radius
 MAX_RADIUS = 40
+MAX_GAP = 40
+EDGES = ("left", "right", "top", "bottom")
+# The numbers xfce4-panel uses for "p=" in a panel's position. 0 is floating.
+SNAP_RIGHT, SNAP_LEFT = (1, 2, 3, 4), (5, 6, 7, 8)
+SNAP_TOP, SNAP_BOTTOM = (2, 6, 9, 11), (4, 8, 10, 12)
+SNAP_MIDDLE = (3, 7, 9, 10)  # centred along the edge
 SEPARATOR_WIDTH = 8  # fixed by xfce4-panel
-DEFAULT = {"radius": 0, "corners": list(CORNERS)}
+DEFAULT = {"radius": 0, "corners": list(CORNERS), "gap": 0}
 
 HELP = (
     ("Round a panel",
@@ -42,6 +51,15 @@ HELP = (
      "Each panel keeps its own setting."),
     ("Undo it",
      "Pick the panel, slide the roundness to Off and press Apply."),
+    ("Float a panel",
+     "Slide Float to choose the gap between the panel and the screen edge, then press Apply. "
+     "Slide it to Off and press Apply to put the panel back where it was."),
+    ("Keep windows clear of a panel",
+     "This is the same setting as \"Reserve space on the screen edge\" in Panel Preferences. "
+     "Xfce ignores it for a floating panel, so this app sets a window manager margin instead. "
+     "If you change it in Panel Preferences while a panel floats, press Apply here again. "
+     "Windows that are already maximised move clear the next time you maximise them. You can "
+     "still drag a window over a panel by hand."),
     ("Why do my panels blink?",
      "They have to restart to show the change. It takes a second or two."),
     ("What is the invisible spacing?",
@@ -56,9 +74,11 @@ HELP = (
     ("What does this app change?",
      "It adds one marked section to ~/.config/gtk-3.0/gtk.css and leaves the rest alone. If "
      "you already had that file, the original is saved beside it as "
-     "gtk.css.before-panel-rounder."),
+     "gtk.css.before-panel-rounder. Floating changes the panel's position and, to keep "
+     "windows clear, the margins in Settings > Workspaces. Both are put back when you turn "
+     "floating off."),
     ("Uninstall",
-     "Set the roundness to Off first, then run this in a terminal:\n"
+     "Set Roundness and Float to Off and press Apply first, then run this in a terminal:\n"
      "sudo apt remove panel-rounder"),
 )
 
@@ -74,40 +94,86 @@ def read_css():
 
 
 def parse_settings(css):
-    """Return {panel_id: {"radius": int, "corners": [...]}} from our block."""
+    """Return {panel_id: {"radius": int, "corners": [...], "gap": int}} from our block.
+
+    A floating panel also has "home", its position before it floated, and "at",
+    the floating position this app gave it.
+    """
     block = BLOCK_RE.search(css)
     match = SETTINGS_RE.search(block.group(0)) if block else None
     if not match:
         return {}
     try:
-        return {
-            int(pid): {
+        found = {}
+        for pid, s in json.loads(match.group(1)).items():
+            values = found[int(pid)] = {
                 "radius": max(0, min(MAX_RADIUS, int(s["radius"]))),
                 "corners": [c for c in CORNERS if c in s["corners"]],
+                "gap": max(0, min(MAX_GAP, int(s.get("gap", 0)))),
             }
-            for pid, s in json.loads(match.group(1)).items()
-        }
+            for key in ("home", "at"):
+                if POSITION_RE.fullmatch(s.get(key, "")):
+                    values[key] = s[key]
+        return found
     except (ValueError, KeyError, TypeError, AttributeError):
         return {}
 
 
-def build_css(old_css, settings):
-    """Return old_css with our block replaced (or removed if nothing is rounded)."""
+def parse_margins(css):
+    """Return {edge: {"old": int, "set": int}}, the margins this app has changed."""
+    block = BLOCK_RE.search(css)
+    match = MARGINS_RE.search(block.group(0)) if block else None
+    try:
+        saved = json.loads(match.group(1)) if match else {}
+        return {e: {"old": int(m["old"]), "set": int(m["set"])}
+                for e, m in saved.items() if e in EDGES}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def plan_margins(wanted, current, ours):
+    """Work out the window manager margins.
+
+    wanted:  {edge: size} that floating panels need
+    current: {edge: size} set right now
+    ours:    what parse_margins returned
+    Returns ({edge: size to set}, {edge: {"old", "set"}} to remember).
+    """
+    changes, remember = {}, {}
+    for edge in EDGES:
+        saved = ours.get(edge)
+        # Someone else changed our margin since? Then theirs is the one to keep.
+        old = saved["old"] if saved and saved["set"] == current[edge] else current[edge]
+        target = max(old, wanted.get(edge, 0))
+        if target != old:
+            remember[edge] = {"old": old, "set": target}
+        if target != current[edge]:
+            changes[edge] = target
+    return changes, remember
+
+
+def build_css(old_css, settings, margins=None):
+    """Return old_css with our block replaced (or removed if there is nothing to keep)."""
     rest = BLOCK_RE.sub("\n", old_css).strip("\n")
-    active = {p: s for p, s in sorted(settings.items()) if s["radius"] and s["corners"]}
-    if not active:
+    active = {p: s for p, s in sorted(settings.items())
+              if (s["radius"] and s["corners"]) or s.get("gap") or s.get("home")}
+    if not active and not margins:
         return rest + "\n" if rest else ""
     lines = [BEGIN, "/* settings: %s */" % json.dumps(active)]
+    if margins:
+        lines.append("/* margins: %s */" % json.dumps(margins))
     for pid, s in active.items():
+        if not (s["radius"] and s["corners"]):
+            continue
         radii = " ".join("%dpx" % (s["radius"] if c in s["corners"] else 0) for c in CORNERS)
         lines.append(".xfce4-panel.background.panel-%d { border-radius: %s; }" % (pid, radii))
     lines.append(END)
     return (rest + "\n\n" if rest else "") + "\n".join(lines) + "\n"
 
 
-def write_css(settings):
+def write_css(settings, margins=None):
     old = read_css()
-    new = build_css(old, settings)
+    new = build_css(old, settings, margins)
     if new == old:
         return
     target = os.path.realpath(CSS_PATH)
@@ -154,6 +220,16 @@ def xfconf_int(channel, prop, default):
         return default
 
 
+def set_xfconf(channel, prop, kind, value):
+    if run("xfconf-query", "-c", channel, "-p", prop, "-n", "-t", kind, "-s", str(value)) is None:
+        raise RuntimeError("Could not change %s in %s." % (prop, channel))
+
+
+def set_margins(margins):
+    for edge, size in margins.items():
+        set_xfconf("xfwm4", "/general/margin_" + edge, "int", size)
+
+
 def panel_version():
     match = re.search(r"xfce4-panel (\d+)\.(\d+)", run("xfce4-panel", "--version") or "")
     return (int(match.group(1)), int(match.group(2))) if match else None
@@ -188,6 +264,17 @@ def start_panel(*args):
     subprocess.Popen(["xfce4-panel", *args], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
+
+
+def ensure_panel():
+    """Start the panel if it is not there. Now and then a restarting panel finds
+    its old self still running and gives up, which would leave no panels at all."""
+    try:
+        if not panel_running():
+            start_panel()
+    except (OSError, GLib.Error):
+        pass
+    return GLib.SOURCE_REMOVE
 
 
 def stop_panel():
@@ -225,6 +312,34 @@ def add_spacers(panel, at_start, at_end):
         raise RuntimeError("Could not add the spacer to the panel.")
 
 
+def floating(home, edge, gap, thickness, area):
+    """Turn an edge position into a floating one, `gap` pixels off that edge.
+
+    A position holds the centre of the panel. xfce4-panel nudges it back on
+    screen if the panel would stick out.
+    """
+    snap, x, y = map(int, POSITION_RE.search(home).groups())
+    left, top, width, height = area
+    half = thickness // 2
+    if edge in ("left", "right"):
+        x = left + gap + half if edge == "left" else left + width - gap - thickness + half
+        if snap in SNAP_MIDDLE:
+            y = top + height // 2
+        elif snap in SNAP_TOP:
+            y = top
+        elif snap in SNAP_BOTTOM:
+            y = top + height - 1
+    else:
+        y = top + gap + half if edge == "top" else top + height - gap - thickness + half
+        if snap in SNAP_MIDDLE:
+            x = left + width // 2
+        elif snap in SNAP_LEFT:
+            x = left
+        elif snap in SNAP_RIGHT:
+            x = left + width - 1
+    return "p=0;x=%d;y=%d" % (x, y)
+
+
 class Panel:
     def __init__(self, pid):
         self.id = pid
@@ -237,7 +352,16 @@ class Panel:
         names = [plugin_name(p) for p in plugins]
         self.start_gap, self.square_start = self._end(names)
         self.end_gap, self.square_end = self._end(names[::-1])
-        self.edge = self._edge(xfconf("xfce4-panel", base + "/position"))
+        self.position = xfconf("xfce4-panel", base + "/position") or ""
+        self.output = xfconf("xfce4-panel", base + "/output-name") or ""
+        # Xfce reserves space unless told not to, and never for a hiding panel.
+        self.reserve = self.read_reserve()
+        self.reserve_edited = False
+        self.autohide = xfconf_int("xfce4-panel", base + "/autohide-behavior", 0) != 0
+        # A floating panel has a 1 px line on each side, unless it has its own background.
+        plain = xfconf_int("xfce4-panel", base + "/background-style", 0) == 0
+        self.floating_thickness = self.thickness + (2 if plain else 0)
+        self.edge = self.edge_of(self.position)
 
     @staticmethod
     def _end(names):
@@ -259,16 +383,61 @@ class Panel:
         return (max(0, wanted - self.start_gap) if start else 0,
                 max(0, wanted - self.end_gap) if end else 0)
 
-    def _edge(self, position):
-        match = re.search(r"x=(-?\d+);y=(-?\d+)", position or "")
+    def read_reserve(self):
+        return xfconf("xfce4-panel", "/panels/panel-%d/enable-struts" % self.id) != "false"
+
+    def monitor(self, position):
+        """The monitor this panel is on, found the way xfce4-panel does it."""
+        display = Gdk.Display.get_default()
+        monitors = [display.get_monitor(i) for i in range(display.get_n_monitors())]
+        for i, monitor in enumerate(monitors):
+            if self.output and self.output in (monitor.get_model(), "monitor-%d" % i):
+                return monitor
+        if self.output == "Primary" and display.get_primary_monitor():
+            return display.get_primary_monitor()
+        _snap, x, y = map(int, POSITION_RE.search(position).groups())
+        return display.get_monitor_at_point(x, y)
+
+    def edge_of(self, position):
+        """Which screen edge a position belongs to: left, right, top, bottom or ""."""
+        match = POSITION_RE.search(position)
         if not match:
             return ""
-        x, y = map(int, match.groups())
-        display = Gdk.Display.get_default()
-        geo = display.get_monitor_at_point(x, y).get_geometry()
+        snap, x, y = map(int, match.groups())
+        sides = ((("left", SNAP_LEFT), ("right", SNAP_RIGHT)) if self.vertical
+                 else (("top", SNAP_TOP), ("bottom", SNAP_BOTTOM)))
+        for edge, snaps in sides:
+            if snap in snaps:
+                return edge
+        geo = self.monitor(position).get_geometry()
         if self.vertical:
             return "left" if x - geo.x < geo.width / 2 else "right"
         return "top" if y - geo.y < geo.height / 2 else "bottom"
+
+    def float_position(self, home, gap):
+        """The position that floats this panel `gap` pixels off the edge it has at `home`."""
+        geo = self.monitor(home).get_geometry()
+        return floating(home, self.edge_of(home), gap, self.floating_thickness,
+                        (geo.x, geo.y, geo.width, geo.height))
+
+    def margin(self, home, gap):
+        """The (edge, size) margin that keeps windows clear while floating, or None.
+
+        Margins belong to the whole desktop, so an edge between two monitors
+        cannot have one.
+        """
+        edge = self.edge_of(home)
+        monitor = self.monitor(home)
+        display = monitor.get_display()
+        geos = [display.get_monitor(i).get_geometry() for i in range(display.get_n_monitors())]
+        geo = monitor.get_geometry()
+        outer = {"left": geo.x == min(g.x for g in geos),
+                 "top": geo.y == min(g.y for g in geos),
+                 "right": geo.x + geo.width == max(g.x + g.width for g in geos),
+                 "bottom": geo.y + geo.height == max(g.y + g.height for g in geos)}
+        if not outer.get(edge):
+            return None
+        return edge, (gap + self.floating_thickness) * monitor.get_scale_factor()
 
     @property
     def label(self):
@@ -333,6 +502,17 @@ class Window(Gtk.ApplicationWindow):
             self.checks[key] = check
         self._row(grid, 2, "Corners", corners)
 
+        self.gap = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, MAX_GAP, 1)
+        self.gap.set_value_pos(Gtk.PositionType.RIGHT)
+        self.gap.connect("format-value", lambda _s, v: "Off" if v < 1 else "%d px" % v)
+        self.gap.connect("value-changed", self.on_edited)
+        self.gap.set_tooltip_text("The gap between the panel and the screen edge")
+        self._row(grid, 3, "_Float", self.gap)
+
+        self.reserve = Gtk.CheckButton.new_with_mnemonic("_Keep windows clear of this panel")
+        self.reserve.connect("toggled", self.on_reserve)
+        grid.attach(self.reserve, 1, 4, 1, 1)
+
         self.preview = Gtk.DrawingArea()
         self.preview.set_size_request(380, 120)
         self.preview.connect("draw", self.on_draw)
@@ -390,8 +570,18 @@ class Window(Gtk.ApplicationWindow):
         self.info.set_visible(problem is not None)
         self.info_label.set_text(problem or "")
         self.info_btn.set_visible(can_fix)
-        for widget in (self.combo, self.scale, self.apply_btn, *self.checks.values()):
+        for widget in (self.combo, self.scale, self.apply_btn, self.gap,
+                       *self.checks.values()):
             widget.set_sensitive(self.usable)
+        self.update_reserve()
+
+    def update_reserve(self):
+        """Xfce never reserves space for a panel that hides itself."""
+        panel = self.panel
+        self.reserve.set_sensitive(bool(self.usable and panel and not panel.autohide))
+        self.reserve.set_tooltip_text(
+            "Not used while the panel hides itself" if panel and panel.autohide else
+            "Maximised windows stop at the panel instead of going under it")
 
     @property
     def panel(self):
@@ -400,7 +590,8 @@ class Window(Gtk.ApplicationWindow):
 
     def current(self):
         return {"radius": int(self.scale.get_value()),
-                "corners": [c for c in CORNERS if self.checks[c].get_active()]}
+                "corners": [c for c in CORNERS if self.checks[c].get_active()],
+                "gap": int(self.gap.get_value())}
 
     def on_panel_changed(self, _combo):
         values = self.settings.get(self.panel.id, DEFAULT)
@@ -408,13 +599,22 @@ class Window(Gtk.ApplicationWindow):
         self.scale.set_value(values["radius"])
         for key, check in self.checks.items():
             check.set_active(key in values["corners"])
+        self.gap.set_value(values["gap"])
+        self.reserve.set_active(self.panel.reserve)
         self.loading = False
+        self.update_reserve()
         self.refresh()
 
     def on_edited(self, _widget):
         if not self.loading and self.panel:
-            self.settings[self.panel.id] = self.current()
+            # Keep "home" and "at", which are not on show.
+            self.settings.setdefault(self.panel.id, {}).update(self.current())
             self.refresh()
+
+    def on_reserve(self, _widget):
+        if not self.loading and self.panel:
+            self.panel.reserve = self.reserve.get_active()
+            self.panel.reserve_edited = True
 
     def refresh(self):
         self.preview.queue_draw()
@@ -441,7 +641,7 @@ class Window(Gtk.ApplicationWindow):
         for panel in self.panels:
             values = self.settings.get(panel.id)
             if values:
-                start, end = panel.spacers_needed(**values)
+                start, end = panel.spacers_needed(values["radius"], values["corners"])
                 if start or end:
                     found.append((panel, start, end))
         return found
@@ -478,19 +678,66 @@ class Window(Gtk.ApplicationWindow):
         dialog.destroy()
         return {Gtk.ResponseType.YES: True, Gtk.ResponseType.NO: False}.get(answer)
 
+    def plan_positions(self):
+        """Work out where each panel goes and the margins floating panels need.
+
+        Returns ({panel_id: position to set}, {edge: margin}).
+        """
+        moves, wanted = {}, {}
+        for panel in self.panels:
+            values = self.settings.get(panel.id)
+            if not values:
+                continue
+            now = xfconf("xfce4-panel", "/panels/panel-%d/position" % panel.id) or ""
+            if now != values.get("at"):
+                # Not floated by us yet, or moved by hand since.
+                values.pop("home", None)
+                values.pop("at", None)
+            if values["gap"] and POSITION_RE.fullmatch(now):
+                home = values.setdefault("home", now)
+                values["at"] = panel.float_position(home, values["gap"])
+                if panel.reserve and not panel.autohide:
+                    margin = panel.margin(home, values["gap"])
+                    if margin:
+                        wanted[margin[0]] = max(margin[1], wanted.get(margin[0], 0))
+            target = values["at"] if values["gap"] and "at" in values else values.get("home", now)
+            if target != now:
+                moves[panel.id] = target
+            if not values["gap"]:
+                values.pop("home", None)
+                values.pop("at", None)
+        return moves, wanted
+
     def on_apply(self, _button):
+        for panel in self.panels:
+            if not panel.reserve_edited:  # it may have changed in Panel Preferences
+                panel.reserve = panel.read_reserve()
         hidden = self.hidden_sides()
         spacing = bool(hidden)
         if hidden and not self.spacer.get_active():
             spacing = self.ask_spacing(self.describe(hidden))
             if spacing is None:
                 return
+        moves, wanted = self.plan_positions()
+        current = {e: xfconf_int("xfwm4", "/general/margin_" + e, 0) for e in EDGES}
+        margins, remember = plan_margins(wanted, current, parse_margins(read_css()))
         try:
-            write_css(self.settings)
+            write_css(self.settings, remember)
         except (OSError, UnicodeError) as err:
             self.error("Could not save the setting", str(err))
             return
         problem = None
+        try:
+            for panel in self.panels:
+                if panel.reserve_edited:
+                    set_xfconf("xfce4-panel", "/panels/panel-%d/enable-struts" % panel.id,
+                               "bool", "true" if panel.reserve else "false")
+                    panel.reserve_edited = False
+            for pid, position in moves.items():
+                set_xfconf("xfce4-panel", "/panels/panel-%d/position" % pid, "string", position)
+            set_margins(margins)
+        except RuntimeError as err:
+            problem = str(err)
         try:
             if spacing:
                 try:
@@ -505,7 +752,9 @@ class Window(Gtk.ApplicationWindow):
                 start_panel("--restart")
         except (OSError, GLib.Error) as err:
             problem = str(err)
-        self.refresh()
+        for seconds in (3, 6):
+            GLib.timeout_add_seconds(seconds, ensure_panel)
+        self.on_panel_changed(self.combo)
         hidden = self.hidden_sides()
         self.status.set_text(
             "Applied, but corners are still square on %s." % self.describe(hidden)
@@ -562,6 +811,16 @@ class Window(Gtk.ApplicationWindow):
             w, h = width - 48, thick
         x, y = (width - w) / 2, (height - h) / 2
         now = self.current()
+        # Sit the panel against its screen edge, or off it by the chosen gap.
+        gap = now["gap"]
+        if panel.edge == "left":
+            x = gap
+        elif panel.edge == "right":
+            x = width - w - gap
+        elif panel.edge == "top":
+            y = gap
+        elif panel.edge == "bottom":
+            y = height - h - gap
         radius = min(now["radius"], w / 2, h / 2)
         r = {c: radius if c in now["corners"] else 0 for c in CORNERS}
         cr.new_sub_path()

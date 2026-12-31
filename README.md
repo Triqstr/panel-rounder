@@ -2,7 +2,7 @@
 
 Round the corners of your Xfce panels, without editing any files. Pick a panel,
 slide the roundness, press Apply. Got two panels and only want one rounded?
-That's what it was made for.
+That's what it was made for. It can also float a panel off the screen edge.
 
 > **This is new.** It works, but few people have tried it yet. Please
 > [report problems](https://github.com/Triqstr/panel-rounder/issues).
@@ -34,6 +34,22 @@ It appears in the menu under Settings. To update, do the same with the newer fil
   have to restart.
 - To undo it, slide the roundness to **Off** and press Apply.
 
+### Floating
+
+Slide **Float** to lift a panel off its screen edge. Slide it to **Off** and
+press Apply to put the panel back where it was.
+
+**Keep windows clear of this panel** is the same setting as "Reserve space" in
+Xfce's Panel Preferences. Xfce ignores that setting for a floating panel, so this
+app sets a window manager margin to do the job. Good to know:
+
+- Windows that are already maximised move clear the next time you maximise them.
+- You can still drag a window over a panel by hand.
+- If you change "Reserve space" in Panel Preferences while a panel floats, press
+  Apply in this app again.
+- A margin runs along the whole desktop edge, so monitors that share that edge
+  share the margin. An edge between two monitors can't have one.
+
 ### Invisible spacing
 
 Some panel items, like Whisker Menu, draw a square background that covers a
@@ -54,15 +70,22 @@ panel, choose Panel > Panel Preferences > Items, and delete the extra separators
 - It adds one marked section to `~/.config/gtk-3.0/gtk.css` and leaves the rest
   alone. If you already had that file, the original is saved beside it as
   `gtk.css.before-panel-rounder`.
+- Floating changes the panel's position, and may change the margins in
+  Settings > Workspaces. Both are put back when you turn floating off.
+- **Keep windows clear** changes the panel's own "Reserve space" setting.
 - If you accept the spacing, it adds separators to that panel's item list.
 
 ## Uninstall
 
-Set the roundness to Off first, then run `sudo apt remove panel-rounder`.
+Set **Roundness** and **Float** to Off and press Apply first, then run `sudo apt remove panel-rounder`.
 
 ## Build the package yourself
 
 Run `./build-deb.sh`. It only needs `dpkg-deb`.
+
+## Run the tests
+
+Run `python3 -m unittest discover tests -v`. They don't touch your panels.
 
 ## Support
 
